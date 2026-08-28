@@ -17,8 +17,25 @@ constexpr std::array<const char*, kDex1Dof> kDefaultCommandTopics{
 constexpr std::array<const char*, kDex1Dof> kDefaultStateTopics{
     "dex1/left/state", "dex1/right/state"};
 constexpr float kDex1ReductionRatio = 25.0f;
+constexpr float kMotorOpenPosition = 5.4f;
+constexpr float kJointClosedPosition = 0.024f;
+constexpr float kJointOpenPosition = -0.020f;
+constexpr float kMotorPerJointPosition =
+    kMotorOpenPosition / (kJointOpenPosition - kJointClosedPosition);
 
 }  // namespace
+
+float Dex1Device::jointPositionToMotor(const float joint_position) {
+  return (joint_position - kJointClosedPosition) * kMotorPerJointPosition;
+}
+
+float Dex1Device::motorPositionToJoint(const float motor_position) {
+  return motor_position / kMotorPerJointPosition + kJointClosedPosition;
+}
+
+float Dex1Device::motorVelocityToJoint(const float motor_velocity) {
+  return motor_velocity / kMotorPerJointPosition;
+}
 
 Dex1Device::Dex1Device(const YAML::Node& config, rclcpp::Node& node) {
   const std::string action_mode =
@@ -87,10 +104,10 @@ Dex1Device::Dex1Device(const YAML::Node& config, rclcpp::Node& node) {
 
 void Dex1Device::read(Dex1StateValues& destination) const {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  destination[0] = position_[0];
-  destination[1] = position_[1];
-  destination[2] = velocity_[0];
-  destination[3] = velocity_[1];
+  destination[0] = motorPositionToJoint(position_[0]);
+  destination[1] = motorPositionToJoint(position_[1]);
+  destination[2] = motorVelocityToJoint(velocity_[0]);
+  destination[3] = motorVelocityToJoint(velocity_[1]);
   destination[4] = torque_[0];
   destination[5] = torque_[1];
 }
@@ -98,7 +115,7 @@ void Dex1Device::read(Dex1StateValues& destination) const {
 void Dex1Device::publishPosition(const std::vector<float>& values) {
   for (std::size_t side = 0; side < kDex1Dof; ++side) {
     auto& motor = command_messages_[side].cmds[0];
-    motor.q = values[side];
+    motor.q = jointPositionToMotor(values[side]);
     motor.dq = 0.0f;
     motor.tau = 0.0f;
     motor.kp = kp_[side];

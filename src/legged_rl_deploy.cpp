@@ -117,7 +117,7 @@ LeggedRLDeploy::~LeggedRLDeploy() = default;
 
 void LeggedRLDeploy::updateFixStand() {
   if (dex1_) {
-    dex1_->publishPosition({3.8f, 3.8f});
+    dex1_->publishPosition({-0.00696f, -0.00696f});
   }
 }
 

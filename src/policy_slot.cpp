@@ -886,7 +886,6 @@ void PolicySlot::assembleObsFrame(const LeggedState& state,
       throw std::runtime_error("[PolicySlot:" + name_ +
                                "] grasp_observation requires a Dex1 device");
     }
-    dex1_device_->read(dex1_input_);
     grasp_reference_motion_->read(grasp_reference, grasp_phase);
   }
 
@@ -1277,6 +1276,9 @@ void PolicySlot::processGraspAction(const std::vector<float>& raw_action) {
 void PolicySlot::updatePolicy(const LeggedState& state,
                               const unitree::common::Gamepad& gamepad,
                               size_t loop_cnt, double ll_dt) {
+  if (dex1_device_ && (has_dex1_input_ || grasp_reference_motion_)) {
+    dex1_device_->read(dex1_input_);
+  }
   assembleObsFrame(state, gamepad, loop_cnt, ll_dt);
 
   if (use_assemble_) {
@@ -1288,9 +1290,6 @@ void PolicySlot::updatePolicy(const LeggedState& state,
 
   for (auto& external : external_inputs_) {
     external.second->read(external_input_buffers_.at(external.first));
-  }
-  if (has_dex1_input_) {
-    dex1_device_->read(dex1_input_);
   }
   if (history_warmup_pending_) {
     initializeHistoryFromCurrentFrame();

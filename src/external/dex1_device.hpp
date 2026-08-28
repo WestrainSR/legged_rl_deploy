@@ -28,6 +28,10 @@ class Dex1Device final {
  private:
   enum class ActionMode { Position, Torque };
 
+  static float jointPositionToMotor(float joint_position);
+  static float motorPositionToJoint(float motor_position);
+  static float motorVelocityToJoint(float motor_velocity);
+
   using Command = unitree_go::msg::MotorCmds;
   using State = unitree_go::msg::MotorStates;
 
