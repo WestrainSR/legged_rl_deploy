@@ -25,6 +25,7 @@ constexpr std::array<float, 4> kDex1ObservationScale{
 constexpr std::array<float, 6> kDex1ObservationScaleWithPosition{
     1.0f / 3.58f, 1.0f / 3.58f, 1.0f / 1.08f, 1.0f / 1.08f,
     1.0f / 125.0f, 1.0f / 125.0f};
+constexpr size_t kGraspReferenceJointCount = 33;
 constexpr std::array<size_t, 29> kGraspBodyReferenceIds{
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
     15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30};
@@ -160,6 +161,11 @@ public:
     reference.resize(joint_count_);
     const size_t offset = frame_ * joint_count_;
     std::copy_n(positions_.begin() + offset, joint_count_, reference.begin());
+  }
+
+  void readInitialPosition(std::vector<float>& reference) const {
+    reference.resize(joint_count_);
+    std::copy_n(positions_.begin(), joint_count_, reference.begin());
   }
 
   void read(std::vector<float>& reference, std::vector<float>& phase) const {
@@ -1071,7 +1077,7 @@ void PolicySlot::assembleObsFrame(const LeggedState& state,
                                  "] grasp_observation requires a reference motion");
       }
       const size_t n = joint_ids_map_.size();
-      const size_t state_joint_count = n + 2 * kDex1Dof;
+      const size_t state_joint_count = kGraspReferenceJointCount;
       const size_t expected = state_joint_count * 4 + 6 + last_action_.size() +
                               grasp_phase.size();
       if (grasp_reference.size() != state_joint_count * 2 ||
@@ -1079,27 +1085,52 @@ void PolicySlot::assembleObsFrame(const LeggedState& state,
         throw std::runtime_error("[PolicySlot:" + name_ +
                                  "] grasp_observation internal dimension mismatch");
       }
+      std::vector<float> default_position;
+      grasp_reference_motion_->readInitialPosition(default_position);
+      if (default_position.size() != state_joint_count) {
+        throw std::runtime_error("[PolicySlot:" + name_ +
+                                 "] grasp default position dimension mismatch");
+      }
+      std::array<float, kGraspReferenceJointCount> measured_position{};
+      std::array<float, kGraspReferenceJointCount> measured_velocity{};
+      for (size_t i = 0; i < 22; ++i) {
+        measured_position[i] =
+            static_cast<float>(state.joint_pos()[joint_ids_map_[i]]) -
+            default_position[i];
+        measured_velocity[i] =
+            static_cast<float>(state.joint_vel()[joint_ids_map_[i]]);
+      }
+      measured_position[22] = dex1_input_[0] - default_position[22];
+      measured_position[23] = dex1_input_[0] - default_position[23];
+      measured_velocity[22] = dex1_input_[2];
+      measured_velocity[23] = dex1_input_[2];
+      for (size_t i = 22; i < n; ++i) {
+        measured_position[i + 2] =
+            static_cast<float>(state.joint_pos()[joint_ids_map_[i]]) -
+            default_position[i + 2];
+        measured_velocity[i + 2] =
+            static_cast<float>(state.joint_vel()[joint_ids_map_[i]]);
+      }
+      measured_position[31] = dex1_input_[1] - default_position[31];
+      measured_position[32] = dex1_input_[1] - default_position[32];
+      measured_velocity[31] = dex1_input_[3];
+      measured_velocity[32] = dex1_input_[3];
+
       size_t out = 0;
       std::copy(grasp_reference.begin(), grasp_reference.end(), v.begin() + out);
       out += grasp_reference.size();
-      for (size_t i = 0; i < n; ++i) {
-        v[out++] = static_cast<float>(state.joint_pos()[joint_ids_map_[i]]);
-      }
-      v[out++] = dex1_input_[0];
-      v[out++] = dex1_input_[1];
-      for (size_t i = 0; i < n; ++i) {
-        v[out++] = static_cast<float>(state.joint_vel()[joint_ids_map_[i]]);
-      }
-      v[out++] = dex1_input_[2];
-      v[out++] = dex1_input_[3];
-      v[out++] = static_cast<float>(state.base_ang_vel_B()[0]);
-      v[out++] = static_cast<float>(state.base_ang_vel_B()[1]);
-      v[out++] = static_cast<float>(state.base_ang_vel_B()[2]);
       const Eigen::Vector3d gravity =
           state.base_quat().conjugate() * Eigen::Vector3d(0, 0, -1);
       v[out++] = static_cast<float>(gravity[0]);
       v[out++] = static_cast<float>(gravity[1]);
       v[out++] = static_cast<float>(gravity[2]);
+      v[out++] = static_cast<float>(state.base_ang_vel_B()[0]);
+      v[out++] = static_cast<float>(state.base_ang_vel_B()[1]);
+      v[out++] = static_cast<float>(state.base_ang_vel_B()[2]);
+      std::copy(measured_position.begin(), measured_position.end(), v.begin() + out);
+      out += measured_position.size();
+      std::copy(measured_velocity.begin(), measured_velocity.end(), v.begin() + out);
+      out += measured_velocity.size();
       std::copy(last_action_.begin(), last_action_.end(), v.begin() + out);
       out += last_action_.size();
       std::copy(grasp_phase.begin(), grasp_phase.end(), v.begin() + out);
