@@ -93,6 +93,7 @@ private:
   void updatePolicy(const LeggedState& state,
                     const unitree::common::Gamepad& gamepad, size_t loop_cnt,
                     double ll_dt);
+  void processGraspAction(const std::vector<float>& raw_action);
   void initializeHistoryFromCurrentFrame();
   const ObsTerm& getObsTermByName(const std::string& name) const;
   static ObsOrderSpec parseOrderSpec(const YAML::Node& node);
@@ -154,6 +155,10 @@ private:
   std::unique_ptr<IMimicSource> mimic_source_;
   bool has_grasp_observation_ = false;
   std::unique_ptr<GraspReferenceMotion> grasp_reference_motion_;
+  std::vector<float> grasp_action_scale_;
+  std::vector<float> grasp_smoothed_residual_;
+  std::array<float, 2> grasp_dex1_smoothed_residual_{};
+  bool grasp_action_initialized_ = false;
   bool has_valid_output_ = false;
   bool repeat_first_history_ = false;
   bool history_warmup_pending_ = false;

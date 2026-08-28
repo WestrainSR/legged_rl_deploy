@@ -25,6 +25,16 @@ constexpr std::array<float, 4> kDex1ObservationScale{
 constexpr std::array<float, 6> kDex1ObservationScaleWithPosition{
     1.0f / 3.58f, 1.0f / 3.58f, 1.0f / 1.08f, 1.0f / 1.08f,
     1.0f / 125.0f, 1.0f / 125.0f};
+constexpr std::array<size_t, 29> kGraspBodyReferenceIds{
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30};
+constexpr float kGraspResidualSmoothingAlpha = 0.85f;
+constexpr float kGraspResidualMaxStepRad = 0.40f;
+constexpr float kGraspDex1ScaleM = 0.004f;
+constexpr float kGraspDex1SmoothingAlpha = 0.85f;
+constexpr float kGraspDex1MaxStepM = 0.010f;
+constexpr float kGraspDex1MinPositionM = -0.0131f;
+constexpr float kGraspDex1MaxPositionM = 0.0158f;
 
 std::vector<float> quatToRpy(const Eigen::Quaterniond& q_in) {
   const double x = q_in.x();
@@ -144,6 +154,12 @@ public:
   void reset() {
     frame_ = 0;
     elapsed_sec_ = times_.empty() ? 0.0f : times_.front();
+  }
+
+  void readPosition(std::vector<float>& reference) const {
+    reference.resize(joint_count_);
+    const size_t offset = frame_ * joint_count_;
+    std::copy_n(positions_.begin() + offset, joint_count_, reference.begin());
   }
 
   void read(std::vector<float>& reference, std::vector<float>& phase) const {
@@ -352,6 +368,13 @@ void PolicySlot::init() {
     throw std::runtime_error("[PolicySlot:" + name_ +
                              "] model action dimension does not match required outputs");
   }
+  if (grasp_reference_motion_) {
+    if (!dex1_device_ || joint_ids_map_.size() != 29 || output_dim_ != 31) {
+      throw std::runtime_error(
+          "[PolicySlot:" + name_ +
+          "] grasp policy requires 29 G1 actions, 2 Dex1 actions, and a Dex1 device");
+    }
+  }
 
   std::cout << "[PolicySlot:" << name_ << "] init done. input_dim=" << input_dim_
             << " output_dim=" << output_dim_ << std::endl;
@@ -385,6 +408,10 @@ void PolicySlot::reset(const LeggedState& state) {
   }
   if (grasp_reference_motion_) {
     grasp_reference_motion_->reset();
+    std::fill(grasp_smoothed_residual_.begin(), grasp_smoothed_residual_.end(),
+              0.0f);
+    grasp_dex1_smoothed_residual_.fill(0.0f);
+    grasp_action_initialized_ = false;
   }
 
   std::cout << "[PolicySlot:" << name_ << "] reset." << std::endl;
@@ -670,14 +697,27 @@ void PolicySlot::initGraspObservation() {
   }
   const std::string resolved_path =
       legged_base::getEnv("WORKSPACE") + "/" + path;
-  std::vector<size_t> reference_joint_ids = joint_ids_map_;
-  reference_joint_ids.push_back(joint_ids_map_.size());
-  reference_joint_ids.push_back(joint_ids_map_.size() + 1);
-  reference_joint_ids.push_back(joint_ids_map_.size() + 2);
-  reference_joint_ids.push_back(joint_ids_map_.size() + 3);
+  // Preserve the NPZ's 33-joint observation order. The action path selects
+  // the 29 G1 joints explicitly and uses the remaining four as Dex1 references.
+  std::vector<size_t> reference_joint_ids(33);
+  for (size_t i = 0; i < reference_joint_ids.size(); ++i) {
+    reference_joint_ids[i] = i;
+  }
   grasp_reference_motion_ = std::make_unique<GraspReferenceMotion>(
       resolved_path, reference_joint_ids, reference_joint_ids.size(), phase_count,
       transition_frames, policy_dt_);
+
+  const YAML::Node action = policyNode_["actions"]["JointPositionAction"];
+  if (!action || !action["scale"]) {
+    throw std::runtime_error("[PolicySlot:" + name_ +
+                             "] grasp action requires JointPositionAction.scale");
+  }
+  grasp_action_scale_ = action["scale"].as<std::vector<float>>();
+  if (grasp_action_scale_.size() != joint_ids_map_.size()) {
+    throw std::runtime_error("[PolicySlot:" + name_ +
+                             "] grasp action scale must match the 29 G1 joints");
+  }
+  grasp_smoothed_residual_.assign(joint_ids_map_.size(), 0.0f);
 }
 
 void PolicySlot::initMimicSource() {
@@ -1125,6 +1165,84 @@ void PolicySlot::pushTermHistory() {
   }
 }
 
+void PolicySlot::processGraspAction(const std::vector<float>& raw_action) {
+  constexpr size_t kBodyActionDim = 29;
+  if (!grasp_reference_motion_ || !dex1_device_ ||
+      raw_action.size() < kBodyActionDim + kDex1Dof ||
+      output_buf_.size() != kBodyActionDim ||
+      grasp_action_scale_.size() != kBodyActionDim) {
+    throw std::runtime_error("[PolicySlot:" + name_ +
+                             "] invalid grasp action dimensions or device");
+  }
+
+  std::vector<float> reference;
+  grasp_reference_motion_->readPosition(reference);
+  if (reference.size() != 33 || robot_model_.qjMinOrder().size() < kBodyActionDim ||
+      robot_model_.qjMaxOrder().size() < kBodyActionDim) {
+    throw std::runtime_error("[PolicySlot:" + name_ +
+                             "] grasp reference or joint-limit dimension mismatch");
+  }
+
+  const auto& q_min = robot_model_.qjMinOrder();
+  const auto& q_max = robot_model_.qjMaxOrder();
+  for (size_t i = 0; i < kBodyActionDim; ++i) {
+    const float raw = raw_action[i];
+    const float scale = grasp_action_scale_[i];
+    const size_t reference_id = kGraspBodyReferenceIds[i];
+    if (!std::isfinite(raw) || !std::isfinite(scale) ||
+        !std::isfinite(reference[reference_id])) {
+      throw std::runtime_error("[PolicySlot:" + name_ +
+                               "] grasp action contains NaN/Inf");
+    }
+
+    const float desired_residual = raw * scale;
+    float& residual = grasp_smoothed_residual_[i];
+    if (!grasp_action_initialized_) {
+      residual = desired_residual;
+    } else {
+      const float step = std::clamp(desired_residual - residual,
+                                    -kGraspResidualMaxStepRad,
+                                    kGraspResidualMaxStepRad);
+      residual += kGraspResidualSmoothingAlpha * step;
+    }
+
+    const float residual_min = static_cast<float>(q_min[i]) - reference[reference_id];
+    const float residual_max = static_cast<float>(q_max[i]) - reference[reference_id];
+    if (residual_min > residual_max) {
+      throw std::runtime_error("[PolicySlot:" + name_ +
+                               "] invalid G1 joint limits for grasp action");
+    }
+    residual = std::clamp(residual, residual_min, residual_max);
+    output_buf_[i] = std::clamp(reference[reference_id] + residual,
+                                static_cast<float>(q_min[i]),
+                                static_cast<float>(q_max[i]));
+  }
+
+  const std::array<float, kDex1Dof> dex1_reference{
+      0.5f * (reference[22] + reference[23]),
+      0.5f * (reference[31] + reference[32])};
+  std::vector<float> dex1_target(kDex1Dof, 0.0f);
+  for (size_t side = 0; side < kDex1Dof; ++side) {
+    const float normalized = std::clamp(raw_action[kBodyActionDim + side],
+                                        -1.0f, 1.0f);
+    const float desired_residual = normalized * kGraspDex1ScaleM;
+    float& residual = grasp_dex1_smoothed_residual_[side];
+    if (!grasp_action_initialized_) {
+      residual = desired_residual;
+    } else {
+      const float step = std::clamp(desired_residual - residual,
+                                    -kGraspDex1MaxStepM,
+                                    kGraspDex1MaxStepM);
+      residual += kGraspDex1SmoothingAlpha * step;
+    }
+    dex1_target[side] = std::clamp(
+        dex1_reference[side] + residual, kGraspDex1MinPositionM,
+        kGraspDex1MaxPositionM);
+  }
+  dex1_device_->publishPosition(dex1_target);
+  grasp_action_initialized_ = true;
+}
+
 void PolicySlot::updatePolicy(const LeggedState& state,
                               const unitree::common::Gamepad& gamepad,
                               size_t loop_cnt, double ll_dt) {
@@ -1149,19 +1267,23 @@ void PolicySlot::updatePolicy(const LeggedState& state,
   }
   policy_runner_->infer(runtime_inputs_, raw_output_.data());
   last_action_ = raw_output_;
-  std::copy_n(raw_output_.begin(), joint_ids_map_.size(), output_buf_.begin());
+  if (grasp_reference_motion_) {
+    processGraspAction(raw_output_);
+  } else {
+    std::copy_n(raw_output_.begin(), joint_ids_map_.size(), output_buf_.begin());
 
-  auto it = actions_.find("JointPositionAction");
-  if (it != actions_.end()) it->second.process(output_buf_);
+    auto it = actions_.find("JointPositionAction");
+    if (it != actions_.end()) it->second.process(output_buf_);
 
-  if (has_dex1_input_) {
-    std::copy_n(raw_output_.begin() + joint_ids_map_.size(), dex1_action_.size(),
-                dex1_action_.begin());
-    actions_.at("Dex1Action").process(dex1_action_);
-    if (dex1_device_->isPositionMode()) {
-      dex1_device_->publishPosition(dex1_action_);
-    } else {
-      dex1_device_->publishTorque(dex1_action_);
+    if (has_dex1_input_) {
+      std::copy_n(raw_output_.begin() + joint_ids_map_.size(), dex1_action_.size(),
+                  dex1_action_.begin());
+      actions_.at("Dex1Action").process(dex1_action_);
+      if (dex1_device_->isPositionMode()) {
+        dex1_device_->publishPosition(dex1_action_);
+      } else {
+        dex1_device_->publishTorque(dex1_action_);
+      }
     }
   }
   if (grasp_reference_motion_) {
