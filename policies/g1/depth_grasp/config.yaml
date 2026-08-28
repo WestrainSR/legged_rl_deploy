@@ -48,14 +48,9 @@ policy:
   external_inputs:
     depth_history:
       type: ros_image
-      topic: /camera/depth/image_rect_raw
-      encoding: 16UC1
+      topic: /camera/depth/image_rect_raw_policy
+      encoding: 32FC1
       history_length: 4
-      depth_scale_m: 0.001
-      invalid_fill_m: 3.0
-      clip_range_m: [0.2, 3.0]
-      normalize_center_m: 1.6
-      normalize_half_range_m: 1.4
       timeout_sec: 0.25
       value_range: [-1.0, 1.0]
 

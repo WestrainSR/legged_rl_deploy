@@ -1,5 +1,6 @@
 #include "legged_rl_deploy/external/ros_image_tensor_input.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -17,11 +18,20 @@ RosImageTensorInput::RosImageTensorInput(
     throw std::runtime_error(source_name_ + " type must be ros_image");
   }
   if (tensor_shape.size() != 4 || tensor_shape[0] != 1 ||
-      tensor_shape[1] != 1) {
-    throw std::runtime_error(source_name_ + " ros_image shape must be [1, 1, H, W]");
+      tensor_shape[1] <= 0 || tensor_shape[2] <= 0 || tensor_shape[3] <= 0) {
+    throw std::runtime_error(source_name_ +
+                             " ros_image shape must be [1, history, H, W]");
   }
+  history_length_ = static_cast<size_t>(tensor_shape[1]);
   height_ = static_cast<size_t>(tensor_shape[2]);
   width_ = static_cast<size_t>(tensor_shape[3]);
+  frame_size_ = height_ * width_;
+  const size_t configured_history =
+      config["history_length"].as<size_t>(history_length_);
+  if (configured_history != history_length_) {
+    throw std::runtime_error(source_name_ +
+                             " history_length must match model channel dimension");
+  }
   encoding_ = config["encoding"].as<std::string>();
   if (encoding_ != "32FC1") {
     throw std::runtime_error(source_name_ + " encoding must be 32FC1");
@@ -44,7 +54,7 @@ RosImageTensorInput::RosImageTensorInput(
     max_value_ = range[1];
   }
 
-  latest_.assign(height_ * width_, 0.0f);
+  latest_.assign(history_length_ * frame_size_, 0.0f);
   const std::string topic = config["topic"].as<std::string>();
   if (topic.empty()) throw std::runtime_error(source_name_ + " topic must not be empty");
   subscription_ = node.create_subscription<sensor_msgs::msg::Image>(
@@ -67,25 +77,40 @@ void RosImageTensorInput::callback(const sensor_msgs::msg::Image& message) {
     error = "image buffer is not tightly packed 32FC1";
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
   if (!error.empty()) {
+    std::lock_guard<std::mutex> lock(mutex_);
     error_ = std::move(error);
     received_ = false;
     return;
   }
 
-  std::memcpy(latest_.data(), message.data.data(), latest_.size() * sizeof(float));
-  for (const float value : latest_) {
+  std::vector<float> frame(frame_size_);
+  std::memcpy(frame.data(), message.data.data(), frame_size_ * sizeof(float));
+
+  for (const float value : frame) {
     if (!std::isfinite(value)) {
+      std::lock_guard<std::mutex> lock(mutex_);
       error_ = "image contains NaN/Inf";
       received_ = false;
       return;
     }
     if (check_range_ && (value < min_value_ || value > max_value_)) {
+      std::lock_guard<std::mutex> lock(mutex_);
       error_ = "image value is outside configured value_range";
       received_ = false;
       return;
     }
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!received_) {
+    for (size_t history = 0; history < history_length_; ++history) {
+      std::copy(frame.begin(), frame.end(),
+                latest_.begin() + history * frame_size_);
+    }
+  } else {
+    std::move(latest_.begin() + frame_size_, latest_.end(), latest_.begin());
+    std::copy(frame.begin(), frame.end(), latest_.end() - frame_size_);
   }
   received_at_ = std::chrono::steady_clock::now();
   error_.clear();

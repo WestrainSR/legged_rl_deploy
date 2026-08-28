@@ -22,12 +22,14 @@
 namespace legged_rl_deploy {
 
 class Dex1Device;
+class GraspReferenceMotion;
 
 class PolicySlot {
 public:
   PolicySlot(const std::string& name, const YAML::Node& policyNode,
              const LeggedModel& model, rclcpp::Node& node,
              Dex1Device* dex1_device = nullptr);
+  ~PolicySlot();
 
   void init();
   void reset(const LeggedState& state);
@@ -78,6 +80,7 @@ private:
   void calculateObsTerm(ObsTerm& term);
   void parseAssemble(const YAML::Node& observations);
   void computeTermHistoryCapacities();
+  void initGraspObservation();
   void initMimicSource();
   void initExternalInputs();
   void updateVelocityCommand(const unitree::common::Gamepad& gamepad);
@@ -149,6 +152,8 @@ private:
   bool has_mimic_term_ = false;
   YAML::Node mimic_params_;
   std::unique_ptr<IMimicSource> mimic_source_;
+  bool has_grasp_observation_ = false;
+  std::unique_ptr<GraspReferenceMotion> grasp_reference_motion_;
   bool has_valid_output_ = false;
   bool repeat_first_history_ = false;
   bool history_warmup_pending_ = false;

@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 
 #include "external/dex1_device.hpp"
+#include "legged_rl_deploy/motion/cnpy.h"
 #include "legged_rl_deploy/motion/local_mimic_adapter.h"
 #include "legged_rl_deploy/motion/redis_mimic_adapter.h"
 #include "legged_rl_deploy/policy/policy_factory.h"
@@ -52,11 +55,179 @@ size_t maxLag(const std::vector<size_t>& lags) {
 
 } // namespace
 
+class GraspReferenceMotion {
+public:
+  GraspReferenceMotion(const std::string& file,
+                       const std::vector<size_t>& joint_ids_map,
+                       size_t joint_count, size_t phase_count,
+                       size_t phase_transition_frames, float policy_dt)
+      : joint_count_(joint_count), phase_count_(phase_count),
+        phase_transition_frames_(phase_transition_frames),
+        policy_dt_(policy_dt) {
+    if (joint_count_ == 0 || joint_ids_map.size() != joint_count_) {
+      throw std::runtime_error(
+          "[GraspReferenceMotion] joint map must match robot joint count");
+    }
+    if (phase_count_ == 0 || !std::isfinite(policy_dt_) || policy_dt_ <= 0.0f) {
+      throw std::runtime_error(
+          "[GraspReferenceMotion] invalid phase count or policy_dt");
+    }
+
+    const cnpy::npz_t arrays = cnpy::npz_load(file);
+    const auto require = [&](const std::string& name) -> const cnpy::NpyArray& {
+      const auto it = arrays.find(name);
+      if (it == arrays.end()) {
+        throw std::runtime_error("[GraspReferenceMotion] missing array " + name);
+      }
+      return it->second;
+    };
+    const auto& joint_pos = require("joint_pos");
+    const auto& joint_vel = require("joint_vel");
+    const auto& phase_id = require("phase_id");
+    if (joint_pos.shape.size() != 2 || joint_vel.shape != joint_pos.shape ||
+        joint_pos.word_size != sizeof(float) ||
+        joint_vel.word_size != sizeof(float) || joint_pos.shape[0] == 0 ||
+        phase_id.shape.size() != 1 || phase_id.shape[0] != joint_pos.shape[0]) {
+      throw std::runtime_error(
+          "[GraspReferenceMotion] reference arrays have invalid shape or dtype");
+    }
+
+    frame_count_ = joint_pos.shape[0];
+    const size_t source_joint_count = joint_pos.shape[1];
+    positions_.resize(frame_count_ * joint_count_);
+    velocities_.resize(frame_count_ * joint_count_);
+    const float* positions = joint_pos.data<float>();
+    const float* velocities = joint_vel.data<float>();
+    for (size_t frame = 0; frame < frame_count_; ++frame) {
+      for (size_t joint = 0; joint < joint_count_; ++joint) {
+        const size_t source_joint = joint_ids_map[joint];
+        if (source_joint >= source_joint_count) {
+          throw std::runtime_error(
+              "[GraspReferenceMotion] joint map exceeds reference joint count");
+        }
+        positions_[frame * joint_count_ + joint] =
+            positions[frame * source_joint_count + source_joint];
+        velocities_[frame * joint_count_ + joint] =
+            velocities[frame * source_joint_count + source_joint];
+      }
+    }
+
+    phase_ids_.resize(frame_count_);
+    for (size_t frame = 0; frame < frame_count_; ++frame) {
+      const int64_t value = readInteger(phase_id, frame);
+      if (value < 0 || static_cast<size_t>(value) >= phase_count_) {
+        throw std::runtime_error(
+            "[GraspReferenceMotion] phase_id is outside configured range");
+      }
+      phase_ids_[frame] = static_cast<size_t>(value);
+    }
+
+    const auto time_it = arrays.find("time_s");
+    if (time_it != arrays.end()) {
+      const auto& time = time_it->second;
+      if (time.shape.size() != 1 || time.shape[0] != frame_count_ ||
+          time.word_size != sizeof(float)) {
+        throw std::runtime_error(
+            "[GraspReferenceMotion] time_s must be float32 [frames]");
+      }
+      times_.assign(time.data<float>(), time.data<float>() + frame_count_);
+      for (size_t i = 0; i < times_.size(); ++i) {
+        if (!std::isfinite(times_[i]) ||
+            (i > 0 && times_[i] <= times_[i - 1])) {
+          throw std::runtime_error(
+              "[GraspReferenceMotion] time_s must be finite and increasing");
+        }
+      }
+    }
+  }
+
+  void reset() {
+    frame_ = 0;
+    elapsed_sec_ = times_.empty() ? 0.0f : times_.front();
+  }
+
+  void read(std::vector<float>& reference, std::vector<float>& phase) const {
+    reference.resize(joint_count_ * 2);
+    const size_t offset = frame_ * joint_count_;
+    std::copy_n(positions_.begin() + offset, joint_count_, reference.begin());
+    std::copy_n(velocities_.begin() + offset, joint_count_,
+                reference.begin() + joint_count_);
+
+    phase.assign(phase_count_ + 1, 0.0f);
+    const size_t current_phase = phase_ids_[frame_];
+    float next_weight = 0.0f;
+    if (phase_transition_frames_ > 0 && current_phase + 1 < phase_count_) {
+      size_t phase_end = frame_ + 1;
+      while (phase_end < frame_count_ &&
+             phase_ids_[phase_end] == current_phase) {
+        ++phase_end;
+      }
+      const size_t remaining = phase_end - frame_;
+      const float numerator =
+          static_cast<float>(phase_transition_frames_) -
+          static_cast<float>(remaining) + 1.0f;
+      next_weight = std::clamp(
+          numerator / static_cast<float>(phase_transition_frames_), 0.0f, 1.0f);
+    }
+    phase[current_phase] = 1.0f - next_weight;
+    if (next_weight > 0.0f) phase[current_phase + 1] = next_weight;
+    phase.back() = frame_count_ == 1
+                       ? 1.0f
+                       : static_cast<float>(frame_) /
+                             static_cast<float>(frame_count_ - 1);
+  }
+
+  void advance() {
+    if (frame_ + 1 >= frame_count_) return;
+    if (times_.empty()) {
+      ++frame_;
+      return;
+    }
+    elapsed_sec_ = std::min(elapsed_sec_ + policy_dt_, times_.back());
+    const auto next = std::upper_bound(times_.begin(), times_.end(),
+                                       elapsed_sec_ + 1.0e-6f);
+    frame_ = next == times_.begin()
+                 ? 0
+                 : static_cast<size_t>(std::distance(times_.begin(), next) - 1);
+  }
+
+private:
+  static int64_t readInteger(const cnpy::NpyArray& array, size_t index) {
+    switch (array.word_size) {
+      case 1:
+        return array.data<int8_t>()[index];
+      case 2:
+        return array.data<int16_t>()[index];
+      case 4:
+        return array.data<int32_t>()[index];
+      case 8:
+        return array.data<int64_t>()[index];
+      default:
+        throw std::runtime_error(
+            "[GraspReferenceMotion] phase_id must use an integer dtype");
+    }
+  }
+
+  size_t joint_count_ = 0;
+  size_t phase_count_ = 0;
+  size_t phase_transition_frames_ = 0;
+  float policy_dt_ = 0.02f;
+  size_t frame_count_ = 0;
+  size_t frame_ = 0;
+  float elapsed_sec_ = 0.0f;
+  std::vector<float> positions_;
+  std::vector<float> velocities_;
+  std::vector<size_t> phase_ids_;
+  std::vector<float> times_;
+};
+
 PolicySlot::PolicySlot(const std::string& name, const YAML::Node& policyNode,
                        const LeggedModel& model, rclcpp::Node& node,
                        Dex1Device* dex1_device)
     : name_(name), policyNode_(policyNode), robot_model_(model), node_(node),
       dex1_device_(dex1_device) {}
+
+PolicySlot::~PolicySlot() = default;
 
 void PolicySlot::init() {
   const auto& pnode = policyNode_;
@@ -167,6 +338,7 @@ void PolicySlot::init() {
   }
   parseAssemble(observations);
   computeTermHistoryCapacities();
+  initGraspObservation();
   initMimicSource();
   initExternalInputs();
   if (has_dex1_input_) {
@@ -211,6 +383,9 @@ void PolicySlot::reset(const LeggedState& state) {
   if (mimic_source_) {
     mimic_source_->reset(state, policy_dt_);
   }
+  if (grasp_reference_motion_) {
+    grasp_reference_motion_->reset();
+  }
 
   std::cout << "[PolicySlot:" << name_ << "] reset." << std::endl;
 }
@@ -220,6 +395,7 @@ void PolicySlot::registryObsTerms(YAML::Node node) {
   obs_term_indices_.clear();
   term_default_lags_.clear();
   has_mimic_term_ = false;
+  has_grasp_observation_ = false;
   mimic_params_ = YAML::Node();
 
   if (!node || !node.IsMap()) {
@@ -265,6 +441,8 @@ void PolicySlot::registryObsTerms(YAML::Node node) {
     if (t.name == "mimic") {
       has_mimic_term_ = true;
       mimic_params_ = t.params;
+    } else if (t.name == "grasp_observation") {
+      has_grasp_observation_ = true;
     }
     obs_terms_.push_back(std::move(t));
   }
@@ -330,6 +508,22 @@ void PolicySlot::calculateObsTerm(ObsTerm& term) {
       }
     } else {
       term.dim = inferred;
+    }
+    return;
+  }
+
+  if (term.name == "grasp_observation") {
+    const size_t phase_count = term.params["phase_count"].as<size_t>(13);
+    const size_t state_joint_count =
+        joint_ids_map_.size() + 2 * kDex1Dof;
+    const size_t inferred = state_joint_count * 4 + 6 + output_dim_ +
+                            phase_count + 1;
+    term.dim = term.params["dim"].as<size_t>(inferred);
+    if (term.dim != inferred) {
+      throw std::runtime_error(
+          "[PolicySlot:" + name_ +
+          "] grasp_observation dim mismatch: inferred=" +
+          std::to_string(inferred) + " cfg=" + std::to_string(term.dim));
     }
     return;
   }
@@ -453,6 +647,37 @@ void PolicySlot::computeTermHistoryCapacities() {
           std::max(term_history_capacity_[term_idx], block_max_lag);
     }
   }
+}
+
+void PolicySlot::initGraspObservation() {
+  if (!has_grasp_observation_) return;
+
+  const YAML::Node term = policyNode_["observations"]["terms"]
+                              ["grasp_observation"];
+  const YAML::Node params = term["params"];
+  const std::string path = policyNode_["reference_motion_path"]
+                               .as<std::string>("");
+  if (path.empty()) {
+    throw std::runtime_error("[PolicySlot:" + name_ +
+                             "] grasp_observation requires reference_motion_path");
+  }
+  const size_t phase_count = params["phase_count"].as<size_t>(13);
+  const size_t transition_frames =
+      params["phase_transition_frames"].as<size_t>(0);
+  if (phase_count == 0) {
+    throw std::runtime_error("[PolicySlot:" + name_ +
+                             "] grasp_observation phase_count must be > 0");
+  }
+  const std::string resolved_path =
+      legged_base::getEnv("WORKSPACE") + "/" + path;
+  std::vector<size_t> reference_joint_ids = joint_ids_map_;
+  reference_joint_ids.push_back(joint_ids_map_.size());
+  reference_joint_ids.push_back(joint_ids_map_.size() + 1);
+  reference_joint_ids.push_back(joint_ids_map_.size() + 2);
+  reference_joint_ids.push_back(joint_ids_map_.size() + 3);
+  grasp_reference_motion_ = std::make_unique<GraspReferenceMotion>(
+      resolved_path, reference_joint_ids, reference_joint_ids.size(), phase_count,
+      transition_frames, policy_dt_);
 }
 
 void PolicySlot::initMimicSource() {
@@ -606,6 +831,17 @@ void PolicySlot::assembleObsFrame(const LeggedState& state,
 
   if (mimic_source_) {
     mimic_source_->step(state);
+  }
+
+  std::vector<float> grasp_reference;
+  std::vector<float> grasp_phase;
+  if (grasp_reference_motion_) {
+    if (!dex1_device_) {
+      throw std::runtime_error("[PolicySlot:" + name_ +
+                               "] grasp_observation requires a Dex1 device");
+    }
+    dex1_device_->read(dex1_input_);
+    grasp_reference_motion_->read(grasp_reference, grasp_phase);
   }
 
   for (size_t term_idx = 0; term_idx < obs_terms_.size(); ++term_idx) {
@@ -789,6 +1025,50 @@ void PolicySlot::assembleObsFrame(const LeggedState& state,
                                  "] mimic read dim mismatch");
       }
 
+    } else if (term.name == "grasp_observation") {
+      if (!grasp_reference_motion_) {
+        throw std::runtime_error("[PolicySlot:" + name_ +
+                                 "] grasp_observation requires a reference motion");
+      }
+      const size_t n = joint_ids_map_.size();
+      const size_t state_joint_count = n + 2 * kDex1Dof;
+      const size_t expected = state_joint_count * 4 + 6 + last_action_.size() +
+                              grasp_phase.size();
+      if (grasp_reference.size() != state_joint_count * 2 ||
+          expected != term.dim) {
+        throw std::runtime_error("[PolicySlot:" + name_ +
+                                 "] grasp_observation internal dimension mismatch");
+      }
+      size_t out = 0;
+      std::copy(grasp_reference.begin(), grasp_reference.end(), v.begin() + out);
+      out += grasp_reference.size();
+      for (size_t i = 0; i < n; ++i) {
+        v[out++] = static_cast<float>(state.joint_pos()[joint_ids_map_[i]]);
+      }
+      v[out++] = dex1_input_[0];
+      v[out++] = dex1_input_[1];
+      for (size_t i = 0; i < n; ++i) {
+        v[out++] = static_cast<float>(state.joint_vel()[joint_ids_map_[i]]);
+      }
+      v[out++] = dex1_input_[2];
+      v[out++] = dex1_input_[3];
+      v[out++] = static_cast<float>(state.base_ang_vel_B()[0]);
+      v[out++] = static_cast<float>(state.base_ang_vel_B()[1]);
+      v[out++] = static_cast<float>(state.base_ang_vel_B()[2]);
+      const Eigen::Vector3d gravity =
+          state.base_quat().conjugate() * Eigen::Vector3d(0, 0, -1);
+      v[out++] = static_cast<float>(gravity[0]);
+      v[out++] = static_cast<float>(gravity[1]);
+      v[out++] = static_cast<float>(gravity[2]);
+      std::copy(last_action_.begin(), last_action_.end(), v.begin() + out);
+      out += last_action_.size();
+      std::copy(grasp_phase.begin(), grasp_phase.end(), v.begin() + out);
+      out += grasp_phase.size();
+      if (out != v.size()) {
+        throw std::runtime_error("[PolicySlot:" + name_ +
+                                 "] grasp_observation output size mismatch");
+      }
+
     } else {
       throw std::runtime_error("[PolicySlot:" + name_ +
                                "] Unknown obs term: " + term.name);
@@ -883,6 +1163,9 @@ void PolicySlot::updatePolicy(const LeggedState& state,
     } else {
       dex1_device_->publishTorque(dex1_action_);
     }
+  }
+  if (grasp_reference_motion_) {
+    grasp_reference_motion_->advance();
   }
   has_valid_output_ = true;
 }

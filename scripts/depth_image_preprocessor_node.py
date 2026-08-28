@@ -17,8 +17,10 @@ from std_msgs.msg import Float32MultiArray
 from depth_image_utils import decode_depth
 
 
-_OUTPUT_WIDTH = 96
-_OUTPUT_HEIGHT = 72
+_OUTPUT_WIDTH = 106
+_OUTPUT_HEIGHT = 60
+_NORMALIZE_CENTER_M = 1.6
+_NORMALIZE_HALF_RANGE_M = 1.4
 
 
 def center_crop_and_resize(depth: np.ndarray) -> np.ndarray:
@@ -54,13 +56,13 @@ class DepthImagePreprocessorNode(Node):
             "input_topic", "/camera/depth/image_rect_raw"
         ).value
         self.output_topic = self.declare_parameter(
-            "output_topic", "/bridge_mjlab_raw_depth/depth_image"
+            "output_topic", "/camera/depth/image_rect_raw_policy"
         ).value
-        self.rate_hz = float(self.declare_parameter("rate_hz", 10.0).value)
+        self.rate_hz = float(self.declare_parameter("rate_hz", 30.0).value)
         self.input_timeout = float(
             self.declare_parameter("input_timeout_sec", 0.3).value
         )
-        self.min_depth = float(self.declare_parameter("min_depth", 0.3).value)
+        self.min_depth = float(self.declare_parameter("min_depth", 0.2).value)
         self.max_depth = float(self.declare_parameter("max_depth", 3.0).value)
         self.depth_scale_16uc1 = float(
             self.declare_parameter("depth_scale_16uc1", 0.001).value
@@ -122,7 +124,11 @@ class DepthImagePreprocessorNode(Node):
             depth_m = np.where(depth_m > 0.0, depth_m, self.max_depth)
             depth_m = np.clip(depth_m, self.min_depth, self.max_depth)
             depth_m = center_crop_and_resize(depth_m).astype(np.float32)
-            camera = (depth_m / self.max_depth).astype(np.float32)
+            camera = np.clip(
+                (depth_m - _NORMALIZE_CENTER_M) / _NORMALIZE_HALF_RANGE_M,
+                -1.0,
+                1.0,
+            ).astype(np.float32)
         except ValueError as exception:
             self.get_logger().warning(
                 str(exception),

@@ -25,8 +25,10 @@ private:
 
   std::string source_name_;
   std::string encoding_;
+  size_t history_length_ = 1;
   size_t height_ = 0;
   size_t width_ = 0;
+  size_t frame_size_ = 0;
   std::chrono::duration<double> timeout_;
   bool check_range_ = false;
   float min_value_ = 0.0f;
