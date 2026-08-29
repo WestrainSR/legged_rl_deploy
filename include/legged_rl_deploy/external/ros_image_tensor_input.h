@@ -18,7 +18,8 @@ public:
                       const YAML::Node& config,
                       const std::vector<int64_t>& tensor_shape);
 
-  void read(std::vector<float>& destination) const;
+  void read(std::vector<float>& destination);
+  void reset();
 
 private:
   void callback(const sensor_msgs::msg::Image& message);
@@ -35,9 +36,11 @@ private:
   float max_value_ = 0.0f;
 
   mutable std::mutex mutex_;
-  std::vector<float> latest_;
+  std::vector<float> latest_frame_;
+  std::vector<float> history_;
   std::chrono::steady_clock::time_point received_at_{};
   bool received_ = false;
+  bool history_initialized_ = false;
   std::string error_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr subscription_;
 };

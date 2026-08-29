@@ -54,7 +54,8 @@ RosImageTensorInput::RosImageTensorInput(
     max_value_ = range[1];
   }
 
-  latest_.assign(history_length_ * frame_size_, 0.0f);
+  latest_frame_.assign(frame_size_, 0.0f);
+  history_.assign(history_length_ * frame_size_, 0.0f);
   const std::string topic = config["topic"].as<std::string>();
   if (topic.empty()) throw std::runtime_error(source_name_ + " topic must not be empty");
   subscription_ = node.create_subscription<sensor_msgs::msg::Image>(
@@ -103,21 +104,13 @@ void RosImageTensorInput::callback(const sensor_msgs::msg::Image& message) {
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!received_) {
-    for (size_t history = 0; history < history_length_; ++history) {
-      std::copy(frame.begin(), frame.end(),
-                latest_.begin() + history * frame_size_);
-    }
-  } else {
-    std::move(latest_.begin() + frame_size_, latest_.end(), latest_.begin());
-    std::copy(frame.begin(), frame.end(), latest_.end() - frame_size_);
-  }
+  latest_frame_ = std::move(frame);
   received_at_ = std::chrono::steady_clock::now();
   error_.clear();
   received_ = true;
 }
 
-void RosImageTensorInput::read(std::vector<float>& destination) const {
+void RosImageTensorInput::read(std::vector<float>& destination) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!received_) {
     throw std::runtime_error(source_name_ +
@@ -127,7 +120,24 @@ void RosImageTensorInput::read(std::vector<float>& destination) const {
   if (std::chrono::steady_clock::now() - received_at_ > timeout_) {
     throw std::runtime_error(source_name_ + " image is stale");
   }
-  destination = latest_;
+  if (!history_initialized_) {
+    for (size_t history = 0; history < history_length_; ++history) {
+      std::copy(latest_frame_.begin(), latest_frame_.end(),
+                history_.begin() + history * frame_size_);
+    }
+    history_initialized_ = true;
+  } else {
+    std::move(history_.begin() + frame_size_, history_.end(), history_.begin());
+    std::copy(latest_frame_.begin(), latest_frame_.end(),
+              history_.end() - frame_size_);
+  }
+  destination = history_;
+}
+
+void RosImageTensorInput::reset() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::fill(history_.begin(), history_.end(), 0.0f);
+  history_initialized_ = false;
 }
 
 }  // namespace legged_rl_deploy

@@ -118,8 +118,12 @@ public:
         }
         positions_[frame * joint_count_ + joint] =
             positions[frame * source_joint_count + source_joint];
+        const size_t velocity_index =
+            joint_vel.fortran_order
+                ? source_joint * frame_count_ + frame
+                : frame * source_joint_count + source_joint;
         velocities_[frame * joint_count_ + joint] =
-            velocities[frame * source_joint_count + source_joint];
+            velocities[velocity_index];
       }
     }
 
@@ -397,6 +401,7 @@ void PolicySlot::reset(const LeggedState& state) {
   for (auto& hist : term_hist_) hist.clear();
   has_valid_output_ = false;
   policy_runner_->reset();
+  for (auto& external : external_inputs_) external.second->reset();
   history_warmup_pending_ = repeat_first_history_;
 
   const auto& q = state.joint_pos();
