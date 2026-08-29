@@ -264,7 +264,8 @@ void PolicySlot::init() {
 
   policy_runner_ = makePolicyRunner(backend);
   policy_runner_->load(model_path, pnode);
-  const YAML::Node states = pnode["model"]["states"];
+  const YAML::Node model = pnode["model"];
+  const YAML::Node states = model ? model["states"] : YAML::Node();
   const YAML::Node history = states ? states["history"] : YAML::Node();
   if (history && history["shape"] && history["shape"].IsSequence() &&
       history["shape"].size() == 3) {

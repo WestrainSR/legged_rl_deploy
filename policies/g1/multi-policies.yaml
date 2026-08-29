@@ -22,6 +22,21 @@ ll_dt: 0.005
 # clip final torque (shared)
 clip_final_tau: false
 
+# Dex1 hand interface shared by policies that use hand actions.
+# The nested depth-grasp config keeps its standalone settings, but the
+# multi-policy loader takes the device config from this master node.
+dex1:
+  action_mode: position
+  torque_limit_nm: 5.0
+  kp: [5.0, 5.0]
+  kd: [0.1, 0.1]
+  command_topics:
+    left: dex1/left/cmd
+    right: dex1/right/cmd
+  state_topics:
+    left: dex1/left/state
+    right: dex1/right/state
+
 # FSM definition
 fsm:
   # The policy to activate when entering HighController state
@@ -38,6 +53,13 @@ fsm:
         jumps1_subject1: R1 + Y
         dance1_subject1: L1 + A
         aba-jumps1_subject1: L1 + B
+        depth_grasp: L2 + Y
+
+    # depth-conditioned grasping / stick pickup
+    depth_grasp:
+      config: src/legged_rl_deploy/policies/g1/depth_grasp/config.yaml
+      transitions:
+        velocity: R2 + A
 
     # unitree_rl_mjlab
     dance1_subject2:
