@@ -14,10 +14,10 @@
 # ============================================================
 
 # lowlevel controller (shared across all policies)
-llc_config_file: src/unitree_lowlevel/config/g1.yaml
+llc_config_file: src/unitree_lowlevel/config/g1_rickshaw.yaml
 
 # override lowlevel dt if needed
-ll_dt: 0.005
+ll_dt: 0.002
 
 # clip final torque (shared)
 clip_final_tau: false
@@ -26,7 +26,7 @@ clip_final_tau: false
 # The nested depth-grasp config keeps its standalone settings, but the
 # multi-policy loader takes the device config from this master node.
 dex1:
-  action_mode: position
+  action_mode: torque
   torque_limit_nm: 5.0
   kp: [5.0, 5.0]
   kd: [0.1, 0.1]
@@ -58,6 +58,13 @@ fsm:
     # depth-conditioned grasping / stick pickup
     depth_grasp:
       config: src/legged_rl_deploy/policies/g1/depth_grasp/config.yaml
+      transitions:
+        velocity: R2 + A
+        rickshaw: L2 + X
+
+    # rickshaw pulling with Dex1 torque control
+    rickshaw:
+      config: src/legged_rl_deploy/policies/g1/velocity/rickshaw/config.yaml
       transitions:
         velocity: R2 + A
 
