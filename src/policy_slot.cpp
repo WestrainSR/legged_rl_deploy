@@ -719,6 +719,23 @@ void PolicySlot::initGraspObservation() {
       resolved_path, reference_joint_ids, reference_joint_ids.size(), phase_count,
       transition_frames, policy_dt_);
 
+  if (params["default_joint_position"]) {
+    grasp_observation_default_position_ =
+        params["default_joint_position"].as<std::vector<float>>();
+  } else {
+    grasp_reference_motion_->readInitialPosition(
+        grasp_observation_default_position_);
+  }
+  if (grasp_observation_default_position_.size() !=
+          kGraspReferenceJointCount ||
+      !std::all_of(grasp_observation_default_position_.begin(),
+                   grasp_observation_default_position_.end(),
+                   [](float value) { return std::isfinite(value); })) {
+    throw std::runtime_error(
+        "[PolicySlot:" + name_ +
+        "] grasp default_joint_position must contain 33 finite values");
+  }
+
   const YAML::Node action = policyNode_["actions"]["JointPositionAction"];
   if (!action || !action["scale"]) {
     throw std::runtime_error("[PolicySlot:" + name_ +
@@ -1090,8 +1107,7 @@ void PolicySlot::assembleObsFrame(const LeggedState& state,
         throw std::runtime_error("[PolicySlot:" + name_ +
                                  "] grasp_observation internal dimension mismatch");
       }
-      std::vector<float> default_position;
-      grasp_reference_motion_->readInitialPosition(default_position);
+      const auto& default_position = grasp_observation_default_position_;
       if (default_position.size() != state_joint_count) {
         throw std::runtime_error("[PolicySlot:" + name_ +
                                  "] grasp default position dimension mismatch");

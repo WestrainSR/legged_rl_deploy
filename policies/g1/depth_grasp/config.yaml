@@ -15,7 +15,7 @@ dex1:
 
 policy:
   backend: ort
-  model_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_depth_final.onnx
+  model_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_depth_student_v4.onnx
   reference_motion_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_visible_balanced_constrained_grasp_reference_v4.npz
   policy_dt: 0.02
   task: grasp
@@ -59,6 +59,15 @@ policy:
       grasp_observation:
         params:
           dim: 183
+          phase_transition_frames: 5
+          # Fixed joint_pos_rel origin used when the v4/v6 policies were trained.
+          default_joint_position: [-0.312, 0.0, 0.0, 0.669, -0.363, 0.0,
+                                   -0.312, 0.0, 0.0, 0.669, -0.363, 0.0,
+                                   0.0, 0.0, 0.0,
+                                   0.2, 0.2, 0.0, 0.6, 0.0, 0.0, 0.0,
+                                   -0.012, -0.012,
+                                   0.2, -0.2, 0.0, 0.6, 0.0, 0.0, 0.0,
+                                   -0.012, -0.012]
 
   actions:
     JointPositionAction:

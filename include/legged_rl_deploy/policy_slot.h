@@ -155,6 +155,7 @@ private:
   std::unique_ptr<IMimicSource> mimic_source_;
   bool has_grasp_observation_ = false;
   std::unique_ptr<GraspReferenceMotion> grasp_reference_motion_;
+  std::vector<float> grasp_observation_default_position_;
   std::vector<float> grasp_action_scale_;
   std::vector<float> grasp_smoothed_residual_;
   std::array<float, 2> grasp_dex1_smoothed_residual_{};
