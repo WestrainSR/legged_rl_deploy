@@ -15,8 +15,8 @@ dex1:
 
 policy:
   backend: ort
-  model_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_depth_student_v4.onnx
-  reference_motion_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_visible_balanced_constrained_grasp_reference_v4.npz
+  model_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_depth_student_v7.onnx
+  reference_motion_path: src/legged_rl_deploy/policies/g1/depth_grasp/g1_visible_balanced_constrained_grasp_reference_v7.npz
   policy_dt: 0.02
   task: grasp
 
